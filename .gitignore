@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+.venv/
+dist/
+work/
+core/_build_signing.py

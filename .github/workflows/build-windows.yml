@@ -1,0 +1,66 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt nuitka zstandard ordered-set
+      - name: Test offline core
+        run: python -m pytest
+      - name: Compile with Nuitka
+        shell: cmd
+        env:
+          NAIWA_SIGNING_KEY: ${{ secrets.NAIWA_SIGNING_KEY }}
+        run: call build_nuitka.bat
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($command) { return $command.Source }
+            foreach ($directory in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+              if ($directory) {
+                $candidate = Join-Path $directory 'Inno Setup 6\ISCC.exe'
+                if (Test-Path $candidate) { return $candidate }
+              }
+            }
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found.' }
+
+          $version = '0.1.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and
+              $env:GITHUB_REF_NAME -match '^v([0-9]+\.[0-9]+\.[0-9]+)$') {
+            $version = $Matches[1]
+          }
+          & $iscc "/DAppVersion=$version" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: NaiwaAssistant-Windows-x64
+          path: dist/installer/NaiwaAssistant_Setup.exe
+          if-no-files-found: error

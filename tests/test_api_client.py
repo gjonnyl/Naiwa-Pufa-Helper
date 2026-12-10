@@ -80,3 +80,10 @@ def test_invalid_success_payload(transport, body):
     opener.open.return_value = Response(body)
     with pytest.raises(ApiError):
         client.ask(QUESTION)
+
+
+@pytest.mark.parametrize("body", [b'{"found":false}', b'{"answer":null}', b'{"answer":[]}'])
+def test_http_200_explicit_bank_miss(transport, body):
+    client, opener = transport
+    opener.open.return_value = Response(body)
+    assert client.ask(QUESTION) == ()

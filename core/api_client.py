@@ -2,15 +2,20 @@
 
 import http.client
 import json
+import re
+import sys
+import unicodedata
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from core.signer import sign
+from config import Config, TEST_LICENSE, app_dir
+from core.signer import sign, signing_key
 
 
 class ApiError(Exception):
@@ -51,6 +56,128 @@ class Question:
     kind: str
     choices: tuple[Choice, ...]
     selected: tuple[str, ...] = ()
+    locked: bool = False
+    all_answered: bool = False
+    exam_key: str = ""
+    remaining_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class AnswerMatch:
+    ids: tuple[str, ...]
+    exact: bool
+
+
+def normalize_loose(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold().strip()
+    text = re.sub(r"^(?:[【\[(](?:单选题|多选题|判断题)[】\])]\s*)", "", text)
+    number = r"[0-9一二三四五六七八九十百]+"
+    prefix = rf"第\s*{number}\s*题|(?:[a-h]|{number})(?:[、:)]|\.(?![0-9]))|\((?:[a-h]|{number})\)"
+    text = re.sub(rf"^(?:{prefix})[\s.、:)]*", "", text)
+    return "".join(char for char in text if char.isalnum())
+
+
+def judgment(value: str) -> str:
+    normalized = normalize_loose(value)
+    if normalized in {"对", "正确", "是", "true"} or value.strip() == "√":
+        return "对"
+    if normalized in {"错", "错误", "否", "false"} or value.strip() == "×":
+        return "错"
+    return ""
+
+
+def match_answer(question: Question, answer: tuple[str | Choice, ...]) -> AnswerMatch | None:
+    if not answer or (question.kind not in ("multi", "multiple") and len(answer) != 1):
+        return None
+    ids = []
+    exact = True
+    for item in answer:
+        label = item.text if isinstance(item, Choice) else item
+        fallback = item.id if isinstance(item, Choice) else item
+        normalized = normalize_loose(label)
+        matches = [choice.id for choice in question.choices
+                   if normalized and normalize_loose(choice.text) == normalized]
+        if len(matches) > 1:
+            return None
+        if not matches:
+            exact = False
+            letter = unicodedata.normalize("NFKC", fallback).strip().upper()
+            if question.kind in ("judge", "judgment") and judgment(fallback):
+                matches = [choice.id for choice in question.choices
+                           if judgment(choice.text) == judgment(fallback)]
+            else:
+                letter_match = re.match(r"^([A-H])(?:$|[.、:)])", letter)
+                if letter_match:
+                    matches = [choice.id for choice in question.choices
+                               if choice.id.upper() == letter_match[1]]
+        if len(matches) != 1 or matches[0] in ids:
+            return None
+        ids.append(matches[0])
+    return AnswerMatch(tuple(ids), exact)
+
+
+def _read_answer(value) -> tuple[str | Choice, ...]:
+    if isinstance(value, (str, dict)):
+        value = [value]
+    if not isinstance(value, list):
+        raise ValueError("Invalid answer")
+    answer = []
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            answer.append(item.strip())
+        elif isinstance(item, dict):
+            text, choice_id = item.get("text", ""), item.get("id", "")
+            if not isinstance(text, str) or not isinstance(choice_id, str) or not (text or choice_id):
+                raise ValueError("Invalid answer option")
+            answer.append(Choice(choice_id, text))
+        else:
+            raise ValueError("Invalid answer option")
+    return tuple(answer)
+
+
+class LocalAnswerBank:
+    def __init__(self, path: Path | None = None):
+        if path is None:
+            roots = (app_dir(), Path(sys.argv[0]).resolve().parent, Path(__file__).resolve().parents[1])
+            path = next((root / "tests" / "sample_bank.json" for root in roots
+                         if (root / "tests" / "sample_bank.json").is_file()), None)
+        self.answers = {}
+        if path is not None:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, list):
+                    raw = {row["question"]: row["answer"] for row in raw
+                           if isinstance(row, dict) and isinstance(row.get("question"), str)
+                           and "answer" in row}
+                if isinstance(raw, dict):
+                    self.answers = self._valid_entries(raw)
+            except (OSError, ValueError):
+                self.answers = {}
+
+    @staticmethod
+    def _valid_entries(raw: dict) -> dict:
+        answers = {}
+        ambiguous = set()
+        for text, value in raw.items():
+            key = normalize_loose(text)
+            try:
+                answer = _read_answer(value)
+            except ValueError:
+                continue
+            if key and answer:
+                if key in answers and answer != answers[key]:
+                    ambiguous.add(key)
+                answers[key] = answer
+        return {key: answer for key, answer in answers.items() if key not in ambiguous}
+
+    def ask(self, question: Question) -> tuple[str | Choice, ...]:
+        return self.answers.get(normalize_loose(question.text), ())
+
+
+def answer_client(config: Config, device: str, *, bank_path: Path | None = None):
+    if config.test_mode or config.license_key == TEST_LICENSE:
+        return LocalAnswerBank(bank_path)
+    return ApiClient(config.api_base_url, config.license_key, device, signing_key())
 
 
 def ask_url(base_url: str) -> str:
@@ -103,7 +230,7 @@ class ApiClient:
         self.clock = clock
         self.timeout = timeout
 
-    def ask(self, question: Question) -> tuple[str, ...]:
+    def ask(self, question: Question) -> tuple[str | Choice, ...]:
         timestamp = str(int(self.clock()))
         request = Request(self.url, method="POST", headers={
             "Content-Type": "application/json",
@@ -114,7 +241,7 @@ class ApiClient:
             "X-Sign": sign(timestamp, self.device, self.license_key, self.key),
         }, data=json.dumps({
             "question": question.text,
-            "type": question.kind,
+            "type": {"multi": "multiple", "judge": "judgment"}.get(question.kind, question.kind),
             "options": [{"id": choice.id, "text": choice.text} for choice in question.choices],
         }, ensure_ascii=False).encode("utf-8"))
         try:
@@ -137,13 +264,12 @@ class ApiClient:
         except (URLError, OSError, http.client.HTTPException):
             raise ApiError("无法连接答题服务或请求超时。") from None
 
-        answer = payload.get("answer")
-        if isinstance(answer, str):
-            answer = [answer]
-        valid = {choice.id for choice in question.choices}
-        if (not isinstance(answer, list) or not answer
-                or any(not isinstance(item, str) or item not in valid for item in answer)
-                or len(set(answer)) != len(answer)
-                or (question.kind != "multiple" and len(answer) != 1)):
+        if payload.get("found") is False or ("answer" in payload and payload["answer"] in (None, "")):
+            return ()
+        try:
+            answer = _read_answer(payload.get("answer"))
+        except ValueError:
+            raise ApiError("答题服务返回的选项无效。") from None
+        if answer and match_answer(question, answer) is None:
             raise ApiError("答题服务返回的选项无效。")
-        return tuple(answer)
+        return answer

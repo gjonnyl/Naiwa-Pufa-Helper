@@ -5,13 +5,14 @@ from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFrame, QLabel, QLineEdit, QVBoxLayout,
 )
 
-from config import Config
+from config import Config, TEST_LICENSE
 from core.api_client import ask_url
 
 
 class LoginDialog(QDialog):
     def __init__(self, config: Config, parent=None):
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.test_mode = False
         self.setWindowTitle("卡密激活")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumWidth(430)
@@ -56,13 +57,22 @@ class LoginDialog(QDialog):
                                    QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存卡密")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        test_button = buttons.addButton("测试模式进入", QDialogButtonBox.ButtonRole.ActionRole)
+        test_button.clicked.connect(self._accept_test)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addWidget(buttons)
         self.license_field.setFocus()
 
+    def _accept_test(self):
+        self.test_mode = True
+        super().accept()
+
     def accept(self):
         key = self.license_field.text().strip()
+        if key == TEST_LICENSE:
+            self._accept_test()
+            return
         try:
             if not key or not key.isascii() or not key.isprintable():
                 raise ValueError("请输入有效的卡密。")

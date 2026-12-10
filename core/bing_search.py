@@ -175,7 +175,7 @@ def score_answers(question: Question, snippets: tuple[Snippet, ...]) -> tuple[tu
 
 
 def search_url(question: Question) -> str:
-    return "https://cn.bing.com/search?" + urlencode({"q": question.text})
+    return "https://cn.bing.com/search?" + urlencode({"q": question.search_text or question.text})
 
 
 def search(question: Question, *, opener=None, timeout: float = 10) -> SearchResult:

@@ -54,6 +54,10 @@ class ExamWorker:
         self.pause()
         self.mode = mode
 
+    def request_support(self, question: Question) -> Action:
+        self.start(Mode.SUPPORT)
+        return self._action("search", question)
+
     def pause(self):
         self.mode = Mode.IDLE
         self.last_advanced_key = self.held_key = None

@@ -5,7 +5,7 @@ import sys
 import threading
 from logging.handlers import RotatingFileHandler
 
-from config import Config, app_dir
+from config import APP_NAME, APP_VERSION, Config, app_dir
 
 
 def configure_logging():
@@ -34,7 +34,9 @@ def main() -> int:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     application = QApplication(sys.argv)
-    application.setApplicationName("Naiwa Assistant")
+    application.setApplicationName(APP_NAME)
+    application.setApplicationDisplayName(APP_NAME)
+    application.setApplicationVersion(APP_VERSION)
     window = MainWindow(Config.load())
     window.show()
     return application.exec()

@@ -4,8 +4,8 @@ import json
 from dataclasses import replace
 from unittest.mock import Mock
 
-from config import Config, TEST_LICENSE
-from core.api_client import Choice, Question, answer_client, match_answer
+from config import Config
+from core.api_client import Choice, Question, LocalAnswerBank, match_answer
 from core.bing_search import SearchResult, parse_bing_html, score_answers, search
 from core.exam_worker import ExamWorker, Mode, submission_due
 from core.selectors import QuestionRecorder, normalize_loose, parse_question
@@ -15,34 +15,25 @@ QUESTION = Question("first", "1． 应当保存哪项材料？", "single", (
 ))
 
 
-def test_local_mode_does_not_construct_signer_or_network_client(tmp_path, monkeypatch):
-    from core import api_client
-
-    signer = Mock(side_effect=AssertionError("signer must stay unused"))
-    remote = Mock(side_effect=AssertionError("network must stay unused"))
-    monkeypatch.setattr(api_client, "signing_key", signer)
-    monkeypatch.setattr(api_client, "ApiClient", remote)
+def test_local_sample_bank_supports_normalized_titles(tmp_path):
     bank = tmp_path / "sample_bank.json"
-    client = answer_client(Config(test_mode=True), "device", bank_path=bank)
-    assert client.ask(QUESTION) == ()
+    assert LocalAnswerBank(bank).ask(QUESTION) == ()
     bank.write_text(json.dumps({"应当保存哪项材料": ["书面记录"]}), encoding="utf-8")
-    client = answer_client(Config(license_key=TEST_LICENSE), "device", bank_path=bank)
-    assert client.ask(QUESTION) == ("书面记录",)
-    remote.assert_not_called()
-    signer.assert_not_called()
+    assert LocalAnswerBank(bank).ask(QUESTION) == ("书面记录",)
 
 
 def test_preferences_round_trip_and_backward_compatibility(tmp_path):
     path = tmp_path / "config.json"
-    path.write_text('{"delay": 2.5, "license_key": "existing"}', encoding="utf-8")
+    path.write_text('{"delay": 2.5, "license_key": "existing", "test_mode": true}', encoding="utf-8")
     config = Config.load(path)
     assert config.license_key == "existing" and config.delay == 2.5
     assert (config.skip_delay, config.submit_minutes, config.auto_next, config.bing_fallback) == (
         3.0, 3, True, True,
     )
-    config.test_mode, config.skip_delay = True, 10.0
+    config.skip_delay = 10.0
     config.save(path)
     assert Config.load(path) == config
+    assert "test_mode" not in json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_normalize_and_match_reordered_text_before_letter():
@@ -115,9 +106,24 @@ def test_recording_deduplicates_reordered_choices_and_exports_utf8_bom(tmp_path)
     assert output.read_bytes().startswith(codecs.BOM_UTF8)
     with output.open(encoding="utf-8-sig", newline="") as stream:
         header, row = csv.reader(stream)
-    assert header == ["题干", "题型", *[f"选项{letter}" for letter in "ABCDEFGH"], "答案"]
-    assert row[:4] == [QUESTION.text, "single", "口头说明", "书面记录"]
-    assert row[-1] == "书面记录"
+    assert header == ["题型", "题目", "选项", "参考答案"]
+    assert row == ["单选题", QUESTION.text, "口头说明 | 书面记录", "书面记录"]
+
+
+def test_recording_judgment_and_csv_quote_escaping(tmp_path):
+    question = replace(QUESTION, text='他问："如何处理",请判断', kind="judge",
+                       choices=(Choice("X", "正确"), Choice("Y", "错误")))
+    recorder = QuestionRecorder(tmp_path / "questions.json")
+    assert recorder.record(question)
+    assert not recorder.record(replace(question, kind="single"))
+    path = tmp_path / "recorded.csv"
+    recorder.export(path)
+    actual = path.read_bytes()
+    assert actual.startswith(codecs.BOM_UTF8)
+    assert '"他问：""如何处理"",请判断"' in actual.decode("utf-8-sig")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.reader(stream))[1] == ["判断题", question.text, "对 | 错", "需人工校对"]
+    assert recorder.for_sync()[0]["options"] == "对 | 错"
 
 
 def test_miss_delays_skip_and_bing_honors_confidence():

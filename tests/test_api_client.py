@@ -5,11 +5,12 @@ from urllib.error import HTTPError
 
 import pytest
 
-from core.api_client import ApiClient, ApiError, AuthorizationError, Choice, Question, RateLimitError
+from core.api_client import ApiClient, ApiError, AuthorizationError, Choice, Question, RateLimitError, account_hash
 from core.signer import sign
 
 
-QUESTION = Question("page#1", "题目", "multiple", (Choice("A", "甲"), Choice("B", "乙")))
+QUESTION = Question("page#1", "题目", "multiple", (Choice("A", "甲"), Choice("B", "乙")),
+                    account_id=account_hash("exam-account"))
 
 
 class Response(io.BytesIO):
@@ -35,6 +36,7 @@ def test_http_200_request_and_response(transport):
     assert {key.lower(): value for key, value in request.header_items()} == {
         "content-type": "application/json", "accept": "application/json",
         "x-license-key": "license", "x-device-id": "device", "x-timestamp": "1700000000",
+        "x-account-id": QUESTION.account_id,
         "x-sign": sign("1700000000", "device", "license", b"key"),
     }
     assert json.loads(request.data) == {
